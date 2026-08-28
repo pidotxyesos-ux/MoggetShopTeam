@@ -18,7 +18,7 @@ from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMar
 # у коді, особливо якщо файл потрапить у публічний репозиторій.
 # =====================================================================
 OPENAI_API_KEY = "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"
-TELEGRAM_BOT_TOKEN = "8628836250:AAFu3eHYTLa9hYtwBBiUemVkPmF_vEDrXos"
+TELEGRAM_BOT_TOKEN = "8628836250:AAE6CQDF113asT3JkMejzx03wTJxFK4LXxE"
 ADMIN_CHAT_ID = 8984958620  # Ваш особистий Telegram ID
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
