@@ -19,7 +19,7 @@ from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMar
 # =====================================================================
 OPENAI_API_KEY = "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"
 TELEGRAM_BOT_TOKEN = "8628836250:AAE6CQDF113asT3JkMejzx03wTJxFK4LXxE"
-ADMIN_CHAT_ID = 8984958620  # Ваш особистий Telegram ID
+ADMIN_CHAT_ID = 8984958620    # Ваш особистий Telegram ID
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
@@ -31,6 +31,18 @@ ALLOWED_USERS = set([ADMIN_CHAT_ID])
 USERNAMES_MAP = {}
 
 user_sessions: Dict[int, dict] = {}
+
+# =====================================================================
+# КОНКУРЕНТНІСТЬ
+# Раніше все робилось строго послідовно (city -> niche -> query -> candidate)
+# з сумарними sleep() на кожному кроці — звідси й повільність. Тепер пошукові
+# запити, обробка кандидатів і ніші йдуть паралельно, обмежені семафорами,
+# щоб не спамити пошук/сайти/OpenAI занадто агресивно і не словити бан.
+# =====================================================================
+SEARCH_SEMAPHORE = asyncio.Semaphore(12)      # одночасні пошукові запити (DDGS)
+CANDIDATE_SEMAPHORE = asyncio.Semaphore(8)    # одночасна обробка кандидатів (фетч сторінок + GPT)
+NICHE_SEMAPHORE = asyncio.Semaphore(4)        # скільки ніш скануємо одночасно
+GPT_SEMAPHORE = asyncio.Semaphore(6)          # одночасні запити до OpenAI
 
 
 def get_session(user_id: int) -> dict:
@@ -45,6 +57,7 @@ def get_session(user_id: int) -> dict:
             },
             "seen_leads": set(),
             "seen_urls": set(),
+            "send_lock": asyncio.Lock(),  # серіалізує відправку повідомлень одному юзеру (Telegram flood-limit)
         }
     return user_sessions[user_id]
 
@@ -186,7 +199,9 @@ class SmartLeadHunter:
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 "Accept-Language": "uk-UA,uk;q=0.9,en;q=0.8",
             }
-            self.session = aiohttp.ClientSession(headers=headers)
+            # більший пул одночасних з'єднань = швидший паралельний фетч сторінок/профілів
+            connector = aiohttp.TCPConnector(limit=40, limit_per_host=8)
+            self.session = aiohttp.ClientSession(headers=headers, connector=connector)
 
     async def close(self):
         if self.session and not self.session.closed:
@@ -210,11 +225,15 @@ class SmartLeadHunter:
                     logging.error(f"Search failed for '{query}': {inner_e}")
                     return []
 
-        return await asyncio.to_thread(_search)
+        async with SEARCH_SEMAPHORE:
+            return await asyncio.to_thread(_search)
 
-    async def multi_source_search(self, niche_name: str, city: str) -> List[Dict]:
-        """Шукає бізнес-профілі (не пости!) в Instagram/TikTok/Maps/фрілансі."""
-        base_query = f"{niche_name} {city}"
+    async def multi_source_search(self, niche_name: str, city: Optional[str]) -> List[Dict]:
+        """Шукає бізнес-профілі (не пости!) в Instagram/TikTok/Maps/фрілансі.
+        Якщо city не задано — шукає одразу по всій Україні (без по-міського перебору),
+        це і швидше, і саме так вимагалось: не 17 послідовних міст, а одна широка сесія."""
+        scope = city if city else "Україна"
+        base_query = f"{niche_name} {scope}"
         query_plan = [
             (base_query, "web"),
             (f"{base_query} site:instagram.com -inurl:reel -inurl:p", "instagram"),
@@ -226,14 +245,12 @@ class SmartLeadHunter:
             (f"{base_query} site:prom.ua", "freelance"),
         ]
 
-        all_results = []
-        seen_urls_local = set()
-
-        for query, source in query_plan:
+        async def run_one(query: str, source: str) -> List[Dict]:
             results = await self.raw_search(query, max_results=3)
+            out = []
             for r in results:
                 url = r.get("href")
-                if not url or url in seen_urls_local:
+                if not url:
                     continue
                 candidate = {
                     "url": url,
@@ -244,15 +261,26 @@ class SmartLeadHunter:
                 # відсіюємо пости/рілси/вакансії/агенції ще ДО обробки — економить час і GPT-запити
                 if is_excluded_candidate(candidate):
                     continue
-                seen_urls_local.add(url)
+                out.append(candidate)
+            return out
+
+        # усі 8 запитів летять одночасно, а не по черзі з паузами між ними
+        results_lists = await asyncio.gather(*[run_one(q, s) for q, s in query_plan])
+
+        all_results = []
+        seen_urls_local = set()
+        for lst in results_lists:
+            for candidate in lst:
+                if candidate["url"] in seen_urls_local:
+                    continue
+                seen_urls_local.add(candidate["url"])
                 all_results.append(candidate)
-            await asyncio.sleep(0.2)
 
         return all_results
 
     async def fetch_page_content(self, url: str) -> Optional[str]:
         try:
-            async with self.session.get(url, timeout=8) as resp:
+            async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
                 if resp.status == 200:
                     return await resp.text()
         except Exception:
@@ -438,17 +466,18 @@ class SmartLeadHunter:
         last_error = None
         for attempt in range(3):
             try:
-                response = await client.chat.completions.create(
-                    model="gpt-4o-mini",
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=1.0,
-                    response_format={"type": "json_object"}
-                )
+                async with GPT_SEMAPHORE:
+                    response = await client.chat.completions.create(
+                        model="gpt-4o-mini",
+                        messages=[{"role": "user", "content": prompt}],
+                        temperature=1.0,
+                        response_format={"type": "json_object"}
+                    )
                 return json.loads(response.choices[0].message.content)
             except Exception as e:
                 last_error = e
                 logging.error(f"GPT Error (attempt {attempt + 1}/3): {e}")
-                await asyncio.sleep(1.5 * (attempt + 1))
+                await asyncio.sleep(1.0 * (attempt + 1))
 
         logging.error(f"GPT fallback used after 3 failed attempts — check API key/quota. Last error: {last_error}")
         return {
@@ -559,7 +588,7 @@ def make_dedupe_key(business_name: str, city: str, contacts: Dict) -> str:
     return f"name:{business_name.strip().lower()}:{city.lower()}"
 
 
-async def process_lead_candidate(candidate: Dict, niche: Dict, city: str, user_id: int, session: dict):
+async def process_lead_candidate(candidate: Dict, niche: Dict, city_label: str, user_id: int, session: dict):
     url = candidate["url"]
     if url in session["seen_urls"]:
         return
@@ -582,11 +611,11 @@ async def process_lead_candidate(candidate: Dict, niche: Dict, city: str, user_i
     business_data = {
         "name": business_name,
         "category": niche['name'],
-        "city": city,
+        "city": city_label,
         "product": niche['product']
     }
 
-    contacts = await hunter.find_contacts_for_candidate(business_name, city, candidate)
+    contacts = await hunter.find_contacts_for_candidate(business_name, city_label, candidate)
     if not contacts['phone'] and not contacts['email'] and not contacts['socials']:
         return
 
@@ -595,7 +624,7 @@ async def process_lead_candidate(candidate: Dict, niche: Dict, city: str, user_i
     if contacts.get("has_real_website") and niche['product'] in ("site_calc", "portfolio_site", "landing_page", "b2b_landing"):
         return
 
-    dedupe_key = make_dedupe_key(business_name, city, contacts)
+    dedupe_key = make_dedupe_key(business_name, city_label, contacts)
     if dedupe_key in session["seen_leads"]:
         return
     session["seen_leads"].add(dedupe_key)
@@ -607,19 +636,28 @@ async def process_lead_candidate(candidate: Dict, niche: Dict, city: str, user_i
     if analysis.get('recommended_price', 0) < session["filters"]['min_price']:
         return
 
-    await send_lead_to_user(user_id, business_data, contacts, analysis)
-    await asyncio.sleep(0.5)
+    # send_lock серіалізує саме відправку в Telegram (щоб не впертися в flood-limit
+    # при паралельній обробці кандидатів) — сам пошук/аналіз лишається паралельним
+    async with session["send_lock"]:
+        await send_lead_to_user(user_id, business_data, contacts, analysis)
+        await asyncio.sleep(0.15)
 
 
-async def process_lead(niche: Dict, city: str, user_id: int, session: dict):
+async def process_lead(niche: Dict, city: Optional[str], user_id: int, session: dict):
+    city_label = city if city else "Україна"
     try:
         candidates = await hunter.multi_source_search(niche['name'], city)
-        for candidate in candidates:
-            if not session["scanning"]:
-                return
-            await process_lead_candidate(candidate, niche, city, user_id, session)
+
+        async def handle(candidate: Dict):
+            async with CANDIDATE_SEMAPHORE:
+                if not session["scanning"]:
+                    return
+                await process_lead_candidate(candidate, niche, city_label, user_id, session)
+
+        # усі кандидати цієї ніші обробляються паралельно (обмежено CANDIDATE_SEMAPHORE)
+        await asyncio.gather(*[handle(c) for c in candidates])
     except Exception as e:
-        logging.error(f"Error processing {niche['name']} in {city} for user {user_id}: {e}")
+        logging.error(f"Error processing {niche['name']} in {city_label} for user {user_id}: {e}")
 
 
 async def scanner_loop(user_id: int):
@@ -628,23 +666,33 @@ async def scanner_loop(user_id: int):
 
     while session["scanning"]:
         filters = session["filters"]
-        cities_to_scan = filters['cities'] if filters['cities'] else list(ALL_CITIES)
         niches_to_scan = [n for n in ALL_NICHES if n['cat'] in filters['categories']] if filters[
             'categories'] else list(ALL_NICHES)
-
-        random.shuffle(cities_to_scan)
         random.shuffle(niches_to_scan)
+
+        # Якщо міста не обрані вручну у фільтрах — шукаємо одразу по всій Україні
+        # (один широкий прохід), а не перебираємо 17 міст по черзі — це і є головна
+        # причина повільності раніше. Якщо конкретні міста обрані — перебираємо саме їх.
+        if filters['cities']:
+            cities_to_scan = list(filters['cities'])
+            random.shuffle(cities_to_scan)
+        else:
+            cities_to_scan = [None]  # None = вся Україна одним проходом
 
         for city in cities_to_scan:
             if not session["scanning"]:
                 break
-            for niche in niches_to_scan:
-                if not session["scanning"]:
-                    break
 
-                logging.info(f"[user {user_id}] Scanning: {niche['name']} in {city}")
-                await process_lead(niche, city, user_id, session)
-                await asyncio.sleep(1)
+            async def run_niche(niche: Dict, _city=city):
+                async with NICHE_SEMAPHORE:
+                    if not session["scanning"]:
+                        return
+                    label = _city if _city else "Україна"
+                    logging.info(f"[user {user_id}] Scanning: {niche['name']} in {label}")
+                    await process_lead(niche, _city, user_id, session)
+
+            # усі ніші для цього "проходу" (місто або вся Україна) скануються паралельно
+            await asyncio.gather(*[run_niche(n) for n in niches_to_scan])
 
 
 # =====================================================================
@@ -868,7 +916,7 @@ async def start_search(message: types.Message):
 
     filters = session["filters"]
     cats = ", ".join([CATEGORIES[c] for c in filters['categories']]) if filters['categories'] else "Усі напрямки"
-    cities = ", ".join(filters['cities']) if filters['cities'] else "Усі міста"
+    cities = ", ".join(filters['cities']) if filters['cities'] else "🇺🇦 Вся Україна (одним проходом)"
 
     await message.answer(
         f"✅ <b>Пошук запущено</b>\n📌 {cats}\n🏙 {cities}\n💰 від {filters['min_price']} грн",
